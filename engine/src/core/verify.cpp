@@ -5033,6 +5033,14 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
 
 bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const OnDevice on_device(device_);
+    // Route 2, defence in depth: capture_deferred commits with base-layer indices only and reads the batch
+    // tail snapshot at the base stride, so with the loop adapter loaded it is a silent-corruption path.
+    // The generate-side guard refuses every flag combination that enables deferred staging; fail loudly
+    // here as well, so no future enablement path can reach it with the adapter on.
+    if (strata::kernels::loop_adapter().loaded()) {
+        err = "verify: the deferred commit is not loop-aware (STRATA_PIPED_MTP stays refused with --loop-adapter)";
+        return false;
+    }
     if (slots_.empty()) { err = "verify: init_deferred_commit before init_slots"; return false; }
     if (rows < 1) { err = "verify: init_deferred_commit needs at least one row"; return false; }
     const ModelGeometry& g = *g_;
