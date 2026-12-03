@@ -21045,7 +21045,7 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || kvg.on || strata::kernels::loop_adapter().loaded())
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
