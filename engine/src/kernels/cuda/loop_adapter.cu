@@ -393,10 +393,17 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     const float* wr = w + (size_t) c * (size_t) n_embd;
     float* yr = out + base;
 
+    // OP-2: with block(256) and n_embd <= 16 * 256, one thread's strided values fit in registers, so the
+    // normalization loop reuses the loaded values instead of a second global read. Same loads, same order.
+    constexpr int kRegCache = 16;
+    const bool cache_ok = (n_embd <= kRegCache * (int) blockDim.x);
+    float v[kRegCache];
+
     float sum = 0.0f;
     for (int i = tid; i < n_embd; i += blockDim.x) {
-        const float v = xr[i];
-        sum += v * v;
+        const float xv = xr[i];
+        if (cache_ok) v[i / blockDim.x] = xv;
+        sum += xv * xv;
     }
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
@@ -414,8 +421,15 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     }
     __syncthreads();
     const float inv = smem[0];
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        yr[i] = xr[i] * inv * wr[i];
+    if (cache_ok) {
+        int k = 0;
+        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
+            yr[i] = v[k] * inv * wr[i];
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            yr[i] = xr[i] * inv * wr[i];
+        }
     }
 }
 
@@ -620,10 +634,17 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     const float* rr = m_ref + base;
     float* yr = R_out + base;
 
+    // OP-2: with block(256) and n_embd <= 16 * 256, one thread's strided cr/rr values fit in registers, so
+    // the mix loop reuses them instead of a second global read. Same loads, same order, same arithmetic.
+    constexpr int kRegCache = 16;
+    const bool cache_ok = (n_embd <= kRegCache * (int) blockDim.x);
+    float cv_c[kRegCache], rv_c[kRegCache];
+
     float sc = 0.0f, sb = 0.0f;
     for (int i = tid; i < n_embd; i += blockDim.x) {
         const float cv = cr[i];
         const float bv = cv + omega * (cv - rr[i]);
+        if (cache_ok) { cv_c[i / blockDim.x] = cv; rv_c[i / blockDim.x] = rr[i]; }
         sc += cv * cv;
         sb += bv * bv;
     }
@@ -646,10 +667,19 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
     __syncthreads();
     const float scale = s1[0];
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        const float cv = cr[i];
-        const float bv = cv + omega * (cv - rr[i]);
-        yr[i] = bv * scale;
+    if (cache_ok) {
+        int k = 0;
+        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
+            const float cv = cv_c[k];
+            const float bv = cv + omega * (cv - rv_c[k]);
+            yr[i] = bv * scale;
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            const float cv = cr[i];
+            const float bv = cv + omega * (cv - rr[i]);
+            yr[i] = bv * scale;
+        }
     }
 }
 
