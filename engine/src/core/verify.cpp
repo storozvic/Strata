@@ -5076,6 +5076,12 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
+    // Route 2, defence in depth (mirrors init_deferred_commit): this commit reads the batch tail snapshot at the
+    // base stride, so with the loop adapter loaded it is a silent-corruption path; refuse here as well.
+    if (loop_adapter().loaded()) {
+        err = "verify: the deferred commit is not loop-aware";
+        return false;
+    }
     const auto key = bkey(rows, S, hbase);
     cudaGraphExec_t& sex = save_bm_[key];
     cudaGraphExec_t& cex = dcommit_bm_[key];
