@@ -372,7 +372,15 @@ LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (dev < 0 || dev >= kMaxDevices) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "loop_adapter: device id %d exceeds kMaxDevices=%d; using device 0\n", dev, kMaxDevices);
+        }
+        return 0;
+    }
     return dev;
 }
 
