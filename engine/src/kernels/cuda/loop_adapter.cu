@@ -661,10 +661,24 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
+// Scalar FP16 -> FP32 row pack: the fallback for widths the float4 kernel
+// cannot serve (cols or src_ld not a multiple of 4). Per-element conversion,
+// valid for every width; this is the pre-vectorization kernel body.
+__global__ void f16_to_f32_rows_scalar_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
+                                              int cols, int rows) {
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    const size_t total = (size_t) rows * (size_t) cols;
+    if (idx >= total) return;
+    const int r = (int) (idx / (size_t) cols);
+    const int c = (int) (idx % (size_t) cols);
+    dst[idx] = __half2float(*reinterpret_cast<const __half*>(&src[(size_t) r * (size_t) src_ld + (size_t) c]));
+}
+
 // Elementwise FP16 -> FP32 row pack for cuBLAS prefill LoRA path.
 // 2D grid (x: column groups of 4*blockDim, y: rows) so each thread converts 4 contiguous columns as one float4
 // store and two __half2 loads, with no per-element int64 div/mod to recover (row, col). cols is a multiple of 4
-// (asserted at launch) and src_ld equals the tensor row width (also a multiple of 4), so with the 256-byte-aligned
+// (checked at launch, scalar fallback otherwise) and src_ld equals the tensor row width (also a multiple of 4),
+// so with the 256-byte-aligned
 // cudaMalloc pointers every __half2 load and float4 store stays naturally aligned. The conversion is per element
 // (__half22float2 == 2x __half2float), so results are bit-identical to the scalar kernel.
 __global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
@@ -1469,9 +1483,17 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
-            assert(lp->in_dim % 4 == 0);   // float4 staging: dims are n_embd/hc_dim/sidecar widths, all multiples of 4
-            f16_to_f32_rows_kernel<<<dim3((unsigned) ((lp->in_dim + 4 * 256 - 1) / (4 * 256)), (unsigned) nt), 256, 0,
-                                      cs>>>(xp, x_ld, st.d_f16_tmp, lp->in_dim, nt);
+            if (lp->in_dim % 4 == 0 && x_ld % 4 == 0) {
+                // float4 staging fast path: dims are n_embd/hc_dim/sidecar widths, all multiples of 4
+                f16_to_f32_rows_kernel<<<dim3((unsigned) ((lp->in_dim + 4 * 256 - 1) / (4 * 256)), (unsigned) nt), 256,
+                                          0, cs>>>(xp, x_ld, st.d_f16_tmp, lp->in_dim, nt);
+            } else {
+                // A width that is not a multiple of 4 takes the scalar kernel: the float4 kernel
+                // would drop the tail columns, and its only guard was an assert (removed by NDEBUG).
+                const size_t total = (size_t) nt * (size_t) lp->in_dim;
+                f16_to_f32_rows_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(
+                    xp, x_ld, st.d_f16_tmp, lp->in_dim, nt);
+            }
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
                         st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
