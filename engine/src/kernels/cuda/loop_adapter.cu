@@ -235,6 +235,7 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
         for (const auto& d : it_sh->second.arr) {
             const int64_t dim = (int64_t) d.num;
             if (dim < 0) { err = "loop_adapter: negative dimension for " + name; return false; }
+            if (dim > 0 && nelem > SIZE_MAX / 4 / (size_t) dim) { err = "loop_adapter: element count overflow for " + name; return false; }
             ht.shape.push_back(dim);
             nelem *= (uint64_t) dim;
         }
