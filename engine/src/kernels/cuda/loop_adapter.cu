@@ -995,7 +995,12 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                     err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
                     return false;
                 }
-                dst = (int) it->second.num;
+                const double v = it->second.num;
+                if (!std::isfinite(v) || v != std::floor(v)) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not an integer in " + jpath;
+                    return false;
+                }
+                dst = (int) v;
                 return true;
             };
             auto get_flt = [&](const char* k, float& dst) -> bool {
