@@ -66,6 +66,48 @@ struct JsonParser {
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        // \uXXXX with surrogate pairs, UTF-8 encoded
+                        auto hex4 = [&](unsigned& cp) -> bool {
+                            cp = 0;
+                            for (int i = 1; i <= 4; ++i) {
+                                const char c = p[i];
+                                cp <<= 4;
+                                if (c >= '0' && c <= '9') cp |= (unsigned) (c - '0');
+                                else if (c >= 'a' && c <= 'f') cp |= (unsigned) (c - 'a' + 10);
+                                else if (c >= 'A' && c <= 'F') cp |= (unsigned) (c - 'A' + 10);
+                                else return false;
+                            }
+                            return true;
+                        };
+                        unsigned cp;
+                        if (end - p < 5 || !hex4(cp)) return false;
+                        p += 4;  // last hex digit; the ++p below steps past it
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') return false;
+                            p += 2;
+                            unsigned lo;
+                            if (end - p < 5 || !hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                            p += 4;
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        }
+                        if (cp < 0x80u) {
+                            out.push_back((char) cp);
+                        } else if (cp < 0x800u) {
+                            out.push_back((char) (0xC0u | (cp >> 6)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back((char) (0xE0u | (cp >> 12)));
+                            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back((char) (0xF0u | (cp >> 18)));
+                            out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        }
+                        break;
+                    }
                     default: out.push_back(*p); break;
                 }
                 ++p;
@@ -918,6 +960,8 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     bool per_pass_cond = true;
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // A sidecar that exists but does not parse, or that carries a wrong-typed field, is a loud error: a silent
+    // fallback to the default core [16,32) is the same failure class as a silent state divergence (F1).
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -926,31 +970,55 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         if (jf) {
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
-            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
-                };
-                auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
-                };
-                auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
-                };
-                auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
-                };
-                get_int("core_start", cfg.core_start);
-                get_int("core_end", cfg.core_end);
-                get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
-                get_flt("lora_alpha", cfg.lora_alpha);
-                get_bool("per_pass_conditioning", per_pass_cond);
-                get_str("mode", cfg.mode);
+            if (!parse_json(jtxt, jroot) || jroot.type != JsonVal::kObj) {
+                err = "loop_adapter: failed to parse sidecar JSON " + jpath;
+                return false;
             }
+            auto get_int = [&](const char* k, int& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kNum) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
+                    return false;
+                }
+                dst = (int) it->second.num;
+                return true;
+            };
+            auto get_flt = [&](const char* k, float& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kNum) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
+                    return false;
+                }
+                dst = (float) it->second.num;
+                return true;
+            };
+            auto get_bool = [&](const char* k, bool& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kBool) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a boolean in " + jpath;
+                    return false;
+                }
+                dst = it->second.b;
+                return true;
+            };
+            auto get_str = [&](const char* k, std::string& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kStr) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a string in " + jpath;
+                    return false;
+                }
+                dst = it->second.str;
+                return true;
+            };
+            if (!get_int("core_start", cfg.core_start) || !get_int("core_end", cfg.core_end) ||
+                !get_int("coda_lora_layers", cfg.coda_lora_layers) || !get_int("t_max", cfg.t_max) ||
+                !get_flt("lora_alpha", cfg.lora_alpha) || !get_bool("per_pass_conditioning", per_pass_cond) ||
+                !get_str("mode", cfg.mode))
+                return false;
         }
     }
 
