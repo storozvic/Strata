@@ -5861,17 +5861,17 @@ int main(int argc, char** argv) {
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
-            // Route 2: plain --batch runs with the loop adapter.  What stays refused is the deferred-commit
-            // family (--batch-mtp / STRATA_PIPED_MTP), whose commit path is not loop-aware.  Only the raw
-            // requests are knowable here; the effective --batch-mtp (STRATA_BATCH_MTP, the DFlash2 slot
-            // drafts) is resolved much later and refused there too (after the batch_mtp resolution below).
+            // Route 2: plain --batch runs with the loop adapter.  What stays refused is --batch-mtp
+            // (the flag, STRATA_BATCH_MTP, the DFlash2 slot drafts), whose deferred commit is not loop-aware.
+            // Only the raw requests are knowable here; the effective --batch-mtp is resolved much later
+            // and refused there too (after the batch_mtp resolution below).  A lone STRATA_PIPED_MTP is
+            // inert: piped needs the effective batch_mtp, so it turns itself off later (the WARNING) and
+            // this start runs plain.
             const char* bm_env = std::getenv("STRATA_BATCH_MTP");
-            const char* pm_env = std::getenv("STRATA_PIPED_MTP");
-            const bool mtp_asked = o.batch_mtp || (bm_env != nullptr && bm_env[0] != '\0' && bm_env[0] != '0') ||
-                                   (pm_env != nullptr && pm_env[0] != '\0' && pm_env[0] != '0');
+            const bool mtp_asked = o.batch_mtp || (bm_env != nullptr && bm_env[0] != '\0' && bm_env[0] != '0');
             if (mtp_asked) {
                 std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch-mtp / "
-                                     "STRATA_PIPED_MTP (the deferred commit is not loop-aware yet)\n");
+                                     "STRATA_BATCH_MTP (the deferred commit is not loop-aware yet)\n");
                 return 2;
             }
         }
@@ -21045,7 +21045,7 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || kvg.on || strata::kernels::loop_adapter().loaded())
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
