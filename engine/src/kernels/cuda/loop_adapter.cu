@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -22,10 +23,13 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kChunkTok = 256;
+constexpr int kChunkTok = 256;     // default prefill rows per chunk; STRATA_LOOP_CHUNK_TOK overrides
+constexpr int kMinChunkTok = 256;  // lower clamp: prefill chunking below 256 rows never helped
+constexpr int kMaxChunkTok = 1024; // upper clamp: grid.y == chunk rows must stay <= 65535
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
+constexpr int kRankBlock = 8;  // proj-A: ranks handled per block so x is read once per 8 ranks
 constexpr float kRmsEps = 1e-6f;
 
 struct HostTensor {
@@ -299,13 +303,13 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> coda_loras;
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
-    float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
-    float* d_sh_lora_tmp = nullptr;  // [kChunkTok, kMaxRank] (dedicated for shared-expert stream!)
-    float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
+    float* d_lora_tmp = nullptr;     // [chunk_tok, kMaxRank]
+    float* d_sh_lora_tmp = nullptr;  // [chunk_tok, kMaxRank] (dedicated for shared-expert stream!)
+    float* d_f16_tmp = nullptr;      // [chunk_tok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
     int max_f16_in_dim = 0;
-    float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    float* d_ws_ns = nullptr;        // [chunk_tok, hc_dim]
+    float* d_ws_na = nullptr;        // [chunk_tok, hc_dim]
+    float* d_ws_rms = nullptr;       // [chunk_tok, hc]
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -393,10 +397,17 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     const float* wr = w + (size_t) c * (size_t) n_embd;
     float* yr = out + base;
 
+    // OP-2: with block(256) and n_embd <= 16 * 256, one thread's strided values fit in registers, so the
+    // normalization loop reuses the loaded values instead of a second global read. Same loads, same order.
+    constexpr int kRegCache = 16;
+    const bool cache_ok = (n_embd <= kRegCache * (int) blockDim.x);
+    float v[kRegCache];
+
     float sum = 0.0f;
     for (int i = tid; i < n_embd; i += blockDim.x) {
-        const float v = xr[i];
-        sum += v * v;
+        const float xv = xr[i];
+        if (cache_ok) v[i / blockDim.x] = xv;
+        sum += xv * xv;
     }
     __shared__ float smem[8];
     const int lane = tid & 31, warp = tid >> 5;
@@ -414,85 +425,136 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
     }
     __syncthreads();
     const float inv = smem[0];
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        yr[i] = xr[i] * inv * wr[i];
+    if (cache_ok) {
+        int k = 0;
+        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
+            yr[i] = v[k] * inv * wr[i];
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            yr[i] = xr[i] * inv * wr[i];
+        }
     }
 }
 
 // Project A: tmp[t, r] = sum_k x[t, k] * A[r, k]
-// Launch: grid(rank, n_tok), block(256)
+// Launch: grid((rank + kRankBlock - 1) / kRankBlock, n_tok), block(256)
 __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
-    assert(blockDim.x == 256);  // smem[8] covers 8 warps
-    const int r = blockIdx.x;
+    assert(blockDim.x == 256);  // smem[kRankBlock][8] covers 8 warps per rank
+    const int r0 = blockIdx.x * kRankBlock;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const float* xr = x + (size_t) t * (size_t) x_ld;
-    const float* ar = a + (size_t) r * (size_t) in_dim;
-    float sum = 0.0f;
-    for (int k = tid; k < in_dim; k += blockDim.x) sum += xr[k] * ar[k];
-    __shared__ float smem[8];
+    float acc[kRankBlock];
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) acc[j] = 0.0f;
+    for (int k = tid; k < in_dim; k += blockDim.x) {
+        const float xv = xr[k];
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            if (r < rank) acc[j] += xv * a[(size_t) r * (size_t) in_dim + (size_t) k];
+        }
+    }
+    __shared__ float smem[kRankBlock][8];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) {
+        const float sum = warp_sum_f(acc[j]);
+        if (lane == 0) smem[j][warp] = sum;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            float tot = (tid < (int) (blockDim.x >> 5)) ? smem[j][tid] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (tid == 0 && r < rank) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
 __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
-    assert(blockDim.x == 256);  // smem[8] covers 8 warps
-    const int r = blockIdx.x;
+    assert(blockDim.x == 256);  // smem[kRankBlock][8] covers 8 warps per rank
+    const int r0 = blockIdx.x * kRankBlock;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const uint16_t* xr = x_f16 + (size_t) t * (size_t) x_ld;
-    const float* ar = a + (size_t) r * (size_t) in_dim;
-    float sum = 0.0f;
+    float acc[kRankBlock];
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) acc[j] = 0.0f;
     for (int k = tid; k < in_dim; k += blockDim.x) {
         const float xv = __half2float(*reinterpret_cast<const __half*>(&xr[k]));
-        sum += xv * ar[k];
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            if (r < rank) acc[j] += xv * a[(size_t) r * (size_t) in_dim + (size_t) k];
+        }
     }
-    __shared__ float smem[8];
+    __shared__ float smem[kRankBlock][8];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) {
+        const float sum = warp_sum_f(acc[j]);
+        if (lane == 0) smem[j][warp] = sum;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            float tot = (tid < (int) (blockDim.x >> 5)) ? smem[j][tid] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (tid == 0 && r < rank) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
 // Project A over concatenated [ns, na] of width 2 * hc_dim
-// Launch: grid(rank, n_tok), block(256)
+// Launch: grid((rank + kRankBlock - 1) / kRankBlock, n_tok), block(256)
 __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const float* __restrict__ na,
                                         const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
                                         int rank) {
-    assert(blockDim.x == 256);  // smem[8] covers 8 warps
-    const int r = blockIdx.x;
+    assert(blockDim.x == 256);  // smem[kRankBlock][8] covers 8 warps per rank
+    const int r0 = blockIdx.x * kRankBlock;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
     const float* nsr = ns + (size_t) t * (size_t) hc_dim;
     const float* nar = na + (size_t) t * (size_t) hc_dim;
-    const float* ar = entry_a + (size_t) r * (size_t) (2 * hc_dim);
-    float sum = 0.0f;
+    float acc[kRankBlock];
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) acc[j] = 0.0f;
     for (int k = tid; k < hc_dim; k += blockDim.x) {
-        sum += nsr[k] * ar[k] + nar[k] * ar[hc_dim + k];
+        const float nsv = nsr[k];
+        const float nav = nar[k];
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            if (r < rank) {
+                const float* ar = entry_a + (size_t) r * (size_t) (2 * hc_dim);
+                acc[j] += nsv * ar[k] + nav * ar[hc_dim + k];
+            }
+        }
     }
-    __shared__ float smem[8];
+    __shared__ float smem[kRankBlock][8];
     const int lane = tid & 31, warp = tid >> 5;
-    sum = warp_sum_f(sum);
-    if (lane == 0) smem[warp] = sum;
+#pragma unroll
+    for (int j = 0; j < kRankBlock; ++j) {
+        const float sum = warp_sum_f(acc[j]);
+        if (lane == 0) smem[j][warp] = sum;
+    }
     __syncthreads();
     if (warp == 0) {
-        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
-        tot = warp_sum_f(tot);
-        if (tid == 0) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+#pragma unroll
+        for (int j = 0; j < kRankBlock; ++j) {
+            const int r = r0 + j;
+            float tot = (tid < (int) (blockDim.x >> 5)) ? smem[j][tid] : 0.0f;
+            tot = warp_sum_f(tot);
+            if (tid == 0 && r < rank) tmp[(size_t) t * (size_t) rank + (size_t) r] = tot;
+        }
     }
 }
 
@@ -506,7 +568,22 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = b_eff + (size_t) o * (size_t) rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            acc += tv.x * bv.x;
+            acc += tv.y * bv.y;
+            acc += tv.z * bv.z;
+            acc += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    }
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
@@ -530,7 +607,22 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = entry_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            delta += tv.x * bv.x;
+            delta += tv.y * bv.y;
+            delta += tv.z * bv.z;
+            delta += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    }
     R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
 }
 
@@ -550,19 +642,54 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = mix_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            delta += tv.x * bv.x;
+            delta += tv.y * bv.y;
+            delta += tv.z * bv.z;
+            delta += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    }
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
-// Elementwise FP16 -> FP32 row pack for cuBLAS prefill LoRA path
-__global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
-                                       int cols, int rows) {
+// Scalar FP16 -> FP32 row pack: the fallback for widths the float4 kernel
+// cannot serve (cols or src_ld not a multiple of 4). Per-element conversion,
+// valid for every width; this is the pre-vectorization kernel body.
+__global__ void f16_to_f32_rows_scalar_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
+                                              int cols, int rows) {
     const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
     const size_t total = (size_t) rows * (size_t) cols;
     if (idx >= total) return;
     const int r = (int) (idx / (size_t) cols);
     const int c = (int) (idx % (size_t) cols);
     dst[idx] = __half2float(*reinterpret_cast<const __half*>(&src[(size_t) r * (size_t) src_ld + (size_t) c]));
+}
+
+// Elementwise FP16 -> FP32 row pack for cuBLAS prefill LoRA path.
+// 2D grid (x: column groups of 4*blockDim, y: rows) so each thread converts 4 contiguous columns as one float4
+// store and two __half2 loads, with no per-element int64 div/mod to recover (row, col). cols is a multiple of 4
+// (checked at launch, scalar fallback otherwise) and src_ld equals the tensor row width (also a multiple of 4),
+// so with the 256-byte-aligned
+// cudaMalloc pointers every __half2 load and float4 store stays naturally aligned. The conversion is per element
+// (__half22float2 == 2x __half2float), so results are bit-identical to the scalar kernel.
+__global__ void f16_to_f32_rows_kernel(const uint16_t* __restrict__ src, int src_ld, float* __restrict__ dst,
+                                       int cols, int rows) {
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (c >= cols) return;
+    const int r = blockIdx.y;
+    const __half2* s2 = reinterpret_cast<const __half2*>(src + (size_t) r * (size_t) src_ld + (size_t) c);
+    const float2 lo = __half22float2(s2[0]);
+    const float2 hi = __half22float2(s2[1]);
+    *reinterpret_cast<float4*>(dst + (size_t) r * (size_t) cols + (size_t) c) = make_float4(lo.x, lo.y, hi.x, hi.y);
 }
 
 // WorkspaceEntry elementwise combine after cuBLAS computed delta [nt, hc_dim]
@@ -620,10 +747,17 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     const float* rr = m_ref + base;
     float* yr = R_out + base;
 
+    // OP-2: with block(256) and n_embd <= 16 * 256, one thread's strided cr/rr values fit in registers, so
+    // the mix loop reuses them instead of a second global read. Same loads, same order, same arithmetic.
+    constexpr int kRegCache = 16;
+    const bool cache_ok = (n_embd <= kRegCache * (int) blockDim.x);
+    float cv_c[kRegCache], rv_c[kRegCache];
+
     float sc = 0.0f, sb = 0.0f;
     for (int i = tid; i < n_embd; i += blockDim.x) {
         const float cv = cr[i];
         const float bv = cv + omega * (cv - rr[i]);
+        if (cache_ok) { cv_c[i / blockDim.x] = cv; rv_c[i / blockDim.x] = rr[i]; }
         sc += cv * cv;
         sb += bv * bv;
     }
@@ -646,10 +780,19 @@ __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const flo
     }
     __syncthreads();
     const float scale = s1[0];
-    for (int i = tid; i < n_embd; i += blockDim.x) {
-        const float cv = cr[i];
-        const float bv = cv + omega * (cv - rr[i]);
-        yr[i] = bv * scale;
+    if (cache_ok) {
+        int k = 0;
+        for (int i = tid; i < n_embd; i += blockDim.x, ++k) {
+            const float cv = cv_c[k];
+            const float bv = cv + omega * (cv - rv_c[k]);
+            yr[i] = bv * scale;
+        }
+    } else {
+        for (int i = tid; i < n_embd; i += blockDim.x) {
+            const float cv = cr[i];
+            const float bv = cv + omega * (cv - rr[i]);
+            yr[i] = bv * scale;
+        }
     }
 }
 
@@ -902,12 +1045,12 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
     st.max_f16_in_dim = max_in_dim;
-    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
-    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * kMaxRank * sizeof(float), err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) max_in_dim * sizeof(float), err));
+    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc * sizeof(float), err));
     if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
         st.reset();
         return false;
@@ -971,7 +1114,24 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.hc = hc;
     cfg.hc_dim = n_embd * hc;
     cfg.ckpt_path = safetensors_path;
+    cfg.chunk_tok = kChunkTok;
     bool per_pass_cond = true;
+
+    // STRATA_LOOP_CHUNK_TOK: opt-in prefill rows per chunked kernel launch. Unset stays byte-identical to the
+    // compile-time default; a non-numeric value is a loud error (same policy as sidecar fields) and values
+    // outside [kMinChunkTok, kMaxChunkTok] are clamped. Loaded once here, read by every chunk loop below.
+    if (const char* s = std::getenv("STRATA_LOOP_CHUNK_TOK")) {
+        int v = 0;
+        const char* q = s;
+        for (; *q >= '0' && *q <= '9'; ++q) {
+            if (v <= kMaxChunkTok) v = v * 10 + (*q - '0');  // saturate long digit strings, then clamp
+        }
+        if (q == s || *q != '\0') {
+            err = std::string("loop_adapter: STRATA_LOOP_CHUNK_TOK is not a number: ") + s;
+            return false;
+        }
+        cfg.chunk_tok = v < kMinChunkTok ? kMinChunkTok : (v > kMaxChunkTok ? kMaxChunkTok : v);
+    }
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
     // A sidecar that exists but does not parse, or that carries a wrong-typed field, is a loud error: a silent
@@ -1197,8 +1357,8 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += la.chunk_tok) {
+        const int nt = std::min(la.chunk_tok, n_tok - t0);
         const float* a_ptr = anchor + (size_t) t0 * (size_t) hc_dim;
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -1220,8 +1380,8 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim);
         } else {
-            workspace_proj_a_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
+            workspace_proj_a_kernel<<<dim3((unsigned) ((rank + kRankBlock - 1) / kRankBlock), (unsigned) nt), 256,
+                                      0, cs>>>(st.d_ws_ns, st.d_ws_na, st.we.entry_a, st.d_lora_tmp, hc_dim, rank);
             workspace_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
@@ -1245,8 +1405,8 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += la.chunk_tok) {
+        const int nt = std::min(la.chunk_tok, n_tok - t0);
         const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -1261,8 +1421,8 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(
-                st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
+            lora_proj_a_f32_kernel<<<dim3((unsigned) ((rank + kRankBlock - 1) / kRankBlock), (unsigned) nt), 256, 0,
+                                      cs>>>(st.d_ws_ns, hc_dim, mx.mix_a, st.d_lora_tmp, hc_dim, rank);
             mixer_combine_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
@@ -1279,13 +1439,14 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const int chunk_tok = g_pub.chunk_tok;
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += chunk_tok) {
+        const int nt = std::min(chunk_tok, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1294,8 +1455,8 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
+            lora_proj_a_f32_kernel<<<dim3((unsigned) ((lp->rank + kRankBlock - 1) / kRankBlock), (unsigned) nt), 256,
+                                      0, cs>>>(xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
         }
@@ -1311,26 +1472,35 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const int chunk_tok = g_pub.chunk_tok;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += chunk_tok) {
+        const int nt = std::min(chunk_tok, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
-            const size_t total = (size_t) nt * (size_t) lp->in_dim;
-            f16_to_f32_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(xp, x_ld, st.d_f16_tmp,
-                                                                                     lp->in_dim, nt);
+            if (lp->in_dim % 4 == 0 && x_ld % 4 == 0) {
+                // float4 staging fast path: dims are n_embd/hc_dim/sidecar widths, all multiples of 4
+                f16_to_f32_rows_kernel<<<dim3((unsigned) ((lp->in_dim + 4 * 256 - 1) / (4 * 256)), (unsigned) nt), 256,
+                                          0, cs>>>(xp, x_ld, st.d_f16_tmp, lp->in_dim, nt);
+            } else {
+                // A width that is not a multiple of 4 takes the scalar kernel: the float4 kernel
+                // would drop the tail columns, and its only guard was an assert (removed by NDEBUG).
+                const size_t total = (size_t) nt * (size_t) lp->in_dim;
+                f16_to_f32_rows_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(
+                    xp, x_ld, st.d_f16_tmp, lp->in_dim, nt);
+            }
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, lp->in_dim,
                         st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank);
             cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff, lp->rank, tmp,
                         lp->rank, &one, yp, y_ld);
         } else {
-            lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
-                                                                                             lp->in_dim, lp->rank);
+            lora_proj_a_f16_kernel<<<dim3((unsigned) ((lp->rank + kRankBlock - 1) / kRankBlock), (unsigned) nt), 256,
+                                      0, cs>>>(xp, x_ld, lp->a, tmp, lp->in_dim, lp->rank);
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
         }
