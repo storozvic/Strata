@@ -85,12 +85,18 @@ struct JsonParser {
                         if (end - p < 5 || !hex4(cp)) return false;
                         p += 4;  // last hex digit; the ++p below steps past it
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') return false;
-                            p += 2;
-                            unsigned lo;
-                            if (end - p < 5 || !hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
-                            p += 4;
-                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') {
+                                cp = 0xFFFDu;  // lone high surrogate -> U+FFFD
+                            } else {
+                                p += 2;
+                                unsigned lo;
+                                if (end - p < 5 || !hex4(lo)) return false;
+                                p += 4;
+                                if (lo < 0xDC00 || lo > 0xDFFF) cp = 0xFFFDu;
+                                else cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            cp = 0xFFFDu;  // stray low surrogate -> U+FFFD
                         }
                         if (cp < 0x80u) {
                             out.push_back((char) cp);
