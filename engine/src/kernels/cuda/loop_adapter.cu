@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -188,9 +189,12 @@ bool parse_json(const std::string& text, JsonVal& root) {
 bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop_adapter: cannot open " + path; return false; }
+    f.seekg(0, std::ios::end);
+    const uint64_t file_size = (uint64_t) f.tellg();
+    f.seekg(0, std::ios::beg);
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (128ull << 20)) {
+    if (!f || hdr_len == 0 || hdr_len > (128ull << 20) || 8ull + hdr_len > file_size) {
         err = "loop_adapter: invalid safetensors header length in " + path;
         return false;
     }
@@ -224,8 +228,13 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
         uint64_t nelem = 1;
         for (const auto& d : it_sh->second.arr) {
             const int64_t dim = (int64_t) d.num;
+            if (dim < 0) { err = "loop_adapter: negative dimension for " + name; return false; }
             ht.shape.push_back(dim);
             nelem *= (uint64_t) dim;
+        }
+        if (data_base + off1 > file_size) {
+            err = "loop_adapter: tensor '" + name + "' data range exceeds the file size of " + path;
+            return false;
         }
         raw.resize((size_t) nbytes);
         f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
@@ -375,6 +384,7 @@ __device__ __forceinline__ float warp_sum_f(float v) {
 __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                        float* __restrict__ out, float* __restrict__ rms_out, int n_embd, int hc,
                                        float eps) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int c = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -413,6 +423,7 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
 // Launch: grid(rank, n_tok), block(256)
 __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -434,6 +445,7 @@ __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, co
 
 __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -461,6 +473,7 @@ __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x
 __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const float* __restrict__ na,
                                         const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
                                         int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -598,6 +611,7 @@ __global__ void gdn_ab_epilogue_kernel(const float* __restrict__ alpha, const fl
 // Launch: grid(hc, n_tok), block(256)
 __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
                                       float* __restrict__ R_out, float omega, int n_embd, int hc) {
+    assert(blockDim.x == 256);  // s1[8]/s2[8] cover 8 warps
     const int c = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -683,7 +697,7 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
         if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
+            itp->second.shape[0] > 0 && itp->second.shape[1] == rank) {
             const int ns = (int) itp->second.shape[0];
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
@@ -768,7 +782,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gs = gsb->data;
             std::vector<float> gm = gmb->data;
             if (per_pass_cond && it_gsp != tensors.end() && it_gsr != tensors.end() && it_gmp != tensors.end() &&
-                it_gmr != tensors.end()) {
+                it_gmr != tensors.end() && it_gsp->second.shape.size() == 2 && it_gsp->second.shape[0] > 0) {
                 const int nsl = (int) it_gsp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
@@ -823,7 +837,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gv = gm->data;
             std::vector<float> dv = dk->data;
             if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
-                it_dr != tensors.end()) {
+                it_dr != tensors.end() && it_gp->second.shape.size() == 2 && it_gp->second.shape[0] > 0) {
                 const int nsl = (int) it_gp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
