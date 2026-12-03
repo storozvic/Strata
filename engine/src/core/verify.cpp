@@ -1665,7 +1665,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaEventRecord(df_join_[i], df_side_[i]);
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
-    const int64_t nQall = g.n_qsa_layers();
+    const int64_t nQall = g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(lb_, le_, g.qsa_interval);
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
@@ -4841,13 +4841,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    const int64_t nQall = nQ + strata::kernels::loop_extra_qsa_slots(lb_, le_, g_->qsa_interval);   // the tail snapshot stride: base QSA layers plus the loop adapter's extra QSA slots (the same nQall as record_window and capture_commit_batch)
     void* d = nullptr;
     if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
         err = "verify: the batch commit staging failed";
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
-    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+    if (cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQall, 1) * TS * 4) != cudaSuccess) {
         err = "verify: the batch buffers do not fit";
         return false;
     }
@@ -4915,7 +4916,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ZV = g.ssm_value_dim, ID = g.idx_key_dim, MT = max_t_;
-    const int64_t CB = 2 + MT, nQ = g.n_qsa_layers();
+    const int64_t CB = 2 + MT, nQall = g.n_qsa_layers() + loop_extra_qsa_slots(lb_, le_, g.qsa_interval);
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
@@ -4929,15 +4930,26 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
         for (int t = 0; t < S; ++t)
             if (t == 0 || rows[t] != rows[t - 1])
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
-        int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
-        for (int64_t l = lb_; l < le_ && ok; ++l) {
+        // Route 2: commit by the loop schedule, as the solo commit (capture_commit) does.  With no adapter
+        // loaded, build_loop_schedule returns the plain layer list with the base ordinals the old running
+        // counters produced, so the recorded graph keeps the same kernel sequence with the same offsets.
+        // With the adapter loaded, the extra-pass steps also commit: their GDN state/conv and QSA
+        // tails/appends come from the scratch the window wrote at the stp ordinals.  No cyclic branch is
+        // needed: init_slots already refused batch windows on a cyclic layer split, so cyc_owner_steps
+        // cannot occur here.
+        const auto commit_plan = build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+        for (size_t sidx = 0; sidx < commit_plan.size() && ok; ++sidx) {
+            const LoopStep& stp = commit_plan[sidx];
+            const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                const int64_t gi = stp.gdn_slot;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
-                // in one launch for all slots; the conv commits stay per slot
+                // in one launch for all slots; the conv commits stay per slot.  With the loop adapter loaded
+                // the groups path stays off - as in the solo commit, whose batched paths are disabled under
+                // the adapter - and every slot takes the per-slot path below.
                 bool one_row = S <= 8;
                 for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
                 strata::kernels::GdnGroups gg;
@@ -4946,11 +4958,11 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                    float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
+                    float* state = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                    gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
+                    gdn_conv_commit(conv, qkv_L_ + (size_t) gi * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
-                    if (g_batch_gdn_groups && one_row) {
+                    if (g_batch_gdn_groups && one_row && !loop_adapter().loaded()) {
                         gg.state[gg.n] = state;
                         gg.keep[gg.n] = keep;
                         gg.first[gg.n] = first;
@@ -4958,37 +4970,36 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                         ++gg.n;
                         continue;
                     }
-                    gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
-                                        gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
-                                        beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
+                    gdn_step_norm_multi(state, h_L_ + (size_t) gi * MT * C + (size_t) first * C, (int) C,
+                                        gate_L_ + (size_t) gi * MT * HV + (size_t) first * HV,
+                                        beta_L_ + (size_t) gi * MT * HV + (size_t) first * HV,
                                         z_ + (size_t) first * ZV, (const float*) wnm->data, EPS,
                                         y_dummy_ + (size_t) first * ZV, (int) g.ssm_k_heads,
                                         (int) HV, t - first, keep, cs_,
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
                 }
                 if (gg.n > 0)
-                    gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
-                                         gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
+                    gdn_step_norm_groups(gg, h_L_ + (size_t) gi * MT * C, (int) C,
+                                         gate_L_ + (size_t) gi * MT * HV, beta_L_ + (size_t) gi * MT * HV,
                                          z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
                                          cs_);
-                ++gdn_index;
             } else {
+                const int64_t qi = stp.qsa_slot;
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
-                    const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
-                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
+                    const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qi];
+                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQall + qi) * TS,
                                      TS, cs_);
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     for (int u = first; u < t; ++u)
-                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
+                        native_qsa_indexer_append(idx_raw_L_ + (size_t) (qi * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
                                                   0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                   rope_scaling(), cs_);
                 }
-                ++qsa_index;
             }
         }
         if (ok && ss_->ple.ready() && ple_stage())
@@ -5022,6 +5033,14 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
 
 bool Verifier::init_deferred_commit(int rows, std::string& err) {
     const OnDevice on_device(device_);
+    // Route 2, defence in depth: capture_deferred commits with base-layer indices only and reads the batch
+    // tail snapshot at the base stride, so with the loop adapter loaded it is a silent-corruption path.
+    // The generate-side guard refuses every flag combination that enables deferred staging; fail loudly
+    // here as well, so no future enablement path can reach it with the adapter on.
+    if (strata::kernels::loop_adapter().loaded()) {
+        err = "verify: the deferred commit is not loop-aware (STRATA_PIPED_MTP stays refused with --loop-adapter)";
+        return false;
+    }
     if (slots_.empty()) { err = "verify: init_deferred_commit before init_slots"; return false; }
     if (rows < 1) { err = "verify: init_deferred_commit needs at least one row"; return false; }
     const ModelGeometry& g = *g_;
@@ -5057,6 +5076,12 @@ bool Verifier::init_deferred_commit(int rows, std::string& err) {
 
 bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& err) {
     using namespace strata::kernels;
+    // Route 2, defence in depth (mirrors init_deferred_commit): this commit reads the batch tail snapshot at the
+    // base stride, so with the loop adapter loaded it is a silent-corruption path; refuse here as well.
+    if (loop_adapter().loaded()) {
+        err = "verify: the deferred commit is not loop-aware";
+        return false;
+    }
     const auto key = bkey(rows, S, hbase);
     cudaGraphExec_t& sex = save_bm_[key];
     cudaGraphExec_t& cex = dcommit_bm_[key];
@@ -5613,7 +5638,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
+    // Route 2: serve the plan the window graph was recorded on, as run() does: with the loop adapter
+    // loaded the graph rings one doorbell per schedule step, not per physical layer.  With no adapter
+    // loaded, build_loop_schedule returns the plain layer list, so the loop is exactly the old one.
+    const auto run_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    const int64_t steps = (int64_t) run_plan.size();
     // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
     // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
     // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
@@ -5642,7 +5671,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         return true;
     }
     for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
+        const int64_t l = run_plan[(size_t) k].layer;
         const uint32_t want = (uint32_t) (k + 1);
         const Clock::time_point a = Clock::now();
         auto last_flush = a;

@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -66,6 +67,48 @@ struct JsonParser {
                     case 'n': out.push_back('\n'); break;
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        // \uXXXX with surrogate pairs, UTF-8 encoded
+                        auto hex4 = [&](unsigned& cp) -> bool {
+                            cp = 0;
+                            for (int i = 1; i <= 4; ++i) {
+                                const char c = p[i];
+                                cp <<= 4;
+                                if (c >= '0' && c <= '9') cp |= (unsigned) (c - '0');
+                                else if (c >= 'a' && c <= 'f') cp |= (unsigned) (c - 'a' + 10);
+                                else if (c >= 'A' && c <= 'F') cp |= (unsigned) (c - 'A' + 10);
+                                else return false;
+                            }
+                            return true;
+                        };
+                        unsigned cp;
+                        if (end - p < 5 || !hex4(cp)) return false;
+                        p += 4;  // last hex digit; the ++p below steps past it
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') return false;
+                            p += 2;
+                            unsigned lo;
+                            if (end - p < 5 || !hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                            p += 4;
+                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                        }
+                        if (cp < 0x80u) {
+                            out.push_back((char) cp);
+                        } else if (cp < 0x800u) {
+                            out.push_back((char) (0xC0u | (cp >> 6)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        } else if (cp < 0x10000u) {
+                            out.push_back((char) (0xE0u | (cp >> 12)));
+                            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back((char) (0xF0u | (cp >> 18)));
+                            out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+                            out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        }
+                        break;
+                    }
                     default: out.push_back(*p); break;
                 }
                 ++p;
@@ -146,9 +189,12 @@ bool parse_json(const std::string& text, JsonVal& root) {
 bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTensor>& out, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { err = "loop_adapter: cannot open " + path; return false; }
+    f.seekg(0, std::ios::end);
+    const uint64_t file_size = (uint64_t) f.tellg();
+    f.seekg(0, std::ios::beg);
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (128ull << 20)) {
+    if (!f || hdr_len == 0 || hdr_len > (128ull << 20) || 8ull + hdr_len > file_size) {
         err = "loop_adapter: invalid safetensors header length in " + path;
         return false;
     }
@@ -182,8 +228,13 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
         uint64_t nelem = 1;
         for (const auto& d : it_sh->second.arr) {
             const int64_t dim = (int64_t) d.num;
+            if (dim < 0) { err = "loop_adapter: negative dimension for " + name; return false; }
             ht.shape.push_back(dim);
             nelem *= (uint64_t) dim;
+        }
+        if (data_base + off1 > file_size) {
+            err = "loop_adapter: tensor '" + name + "' data range exceeds the file size of " + path;
+            return false;
         }
         raw.resize((size_t) nbytes);
         f.seekg((std::streamoff) (data_base + off0), std::ios::beg);
@@ -333,6 +384,7 @@ __device__ __forceinline__ float warp_sum_f(float v) {
 __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                        float* __restrict__ out, float* __restrict__ rms_out, int n_embd, int hc,
                                        float eps) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int c = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -371,6 +423,7 @@ __global__ void grouped_rmsnorm_kernel(const float* __restrict__ x, const float*
 // Launch: grid(rank, n_tok), block(256)
 __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -392,6 +445,7 @@ __global__ void lora_proj_a_f32_kernel(const float* __restrict__ x, int x_ld, co
 
 __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x_ld, const float* __restrict__ a,
                                        float* __restrict__ tmp, int in_dim, int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -419,6 +473,7 @@ __global__ void lora_proj_a_f16_kernel(const uint16_t* __restrict__ x_f16, int x
 __global__ void workspace_proj_a_kernel(const float* __restrict__ ns, const float* __restrict__ na,
                                         const float* __restrict__ entry_a, float* __restrict__ tmp, int hc_dim,
                                         int rank) {
+    assert(blockDim.x == 256);  // smem[8] covers 8 warps
     const int r = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -556,6 +611,7 @@ __global__ void gdn_ab_epilogue_kernel(const float* __restrict__ alpha, const fl
 // Launch: grid(hc, n_tok), block(256)
 __global__ void loop_cd_hidden_kernel(const float* __restrict__ m_cur, const float* __restrict__ m_ref,
                                       float* __restrict__ R_out, float omega, int n_embd, int hc) {
+    assert(blockDim.x == 256);  // s1[8]/s2[8] cover 8 warps
     const int c = blockIdx.x;
     const int t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -641,7 +697,7 @@ bool upload_folded_lora(LoopAdapterStore& st, const std::map<std::string, HostTe
         auto itp = tensors.find(pfx + ".pass_delta");
         auto itr = tensors.find(pfx + ".rem_delta");
         if (itp != tensors.end() && itr != tensors.end() && itp->second.shape.size() == 2 &&
-            itp->second.shape[1] == rank) {
+            itp->second.shape[0] > 0 && itp->second.shape[1] == rank) {
             const int ns = (int) itp->second.shape[0];
             const int pi = clamp_slot(p_idx, ns, max_slot);
             const int ri = clamp_slot(rem_idx, ns, max_slot);
@@ -726,7 +782,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gs = gsb->data;
             std::vector<float> gm = gmb->data;
             if (per_pass_cond && it_gsp != tensors.end() && it_gsr != tensors.end() && it_gmp != tensors.end() &&
-                it_gmr != tensors.end()) {
+                it_gmr != tensors.end() && it_gsp->second.shape.size() == 2 && it_gsp->second.shape[0] > 0) {
                 const int nsl = (int) it_gsp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
@@ -781,7 +837,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
             std::vector<float> gv = gm->data;
             std::vector<float> dv = dk->data;
             if (per_pass_cond && it_gp != tensors.end() && it_gr != tensors.end() && it_dp != tensors.end() &&
-                it_dr != tensors.end()) {
+                it_dr != tensors.end() && it_gp->second.shape.size() == 2 && it_gp->second.shape[0] > 0) {
                 const int nsl = (int) it_gp->second.shape[0];
                 const int pi = clamp_slot(p_idx, nsl, max_slot);
                 const int ri = clamp_slot(rem_idx, nsl, max_slot);
@@ -918,6 +974,8 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     bool per_pass_cond = true;
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
+    // A sidecar that exists but does not parse, or that carries a wrong-typed field, is a loud error: a silent
+    // fallback to the default core [16,32) is the same failure class as a silent state divergence (F1).
     {
         std::string jpath = safetensors_path;
         const size_t dot = jpath.rfind(".safetensors");
@@ -926,31 +984,55 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         if (jf) {
             std::string jtxt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
             JsonVal jroot;
-            if (parse_json(jtxt, jroot) && jroot.type == JsonVal::kObj) {
-                auto get_int = [&](const char* k, int& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (int) it->second.num;
-                };
-                auto get_flt = [&](const char* k, float& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kNum) dst = (float) it->second.num;
-                };
-                auto get_bool = [&](const char* k, bool& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kBool) dst = it->second.b;
-                };
-                auto get_str = [&](const char* k, std::string& dst) {
-                    auto it = jroot.obj.find(k);
-                    if (it != jroot.obj.end() && it->second.type == JsonVal::kStr) dst = it->second.str;
-                };
-                get_int("core_start", cfg.core_start);
-                get_int("core_end", cfg.core_end);
-                get_int("coda_lora_layers", cfg.coda_lora_layers);
-                get_int("t_max", cfg.t_max);
-                get_flt("lora_alpha", cfg.lora_alpha);
-                get_bool("per_pass_conditioning", per_pass_cond);
-                get_str("mode", cfg.mode);
+            if (!parse_json(jtxt, jroot) || jroot.type != JsonVal::kObj) {
+                err = "loop_adapter: failed to parse sidecar JSON " + jpath;
+                return false;
             }
+            auto get_int = [&](const char* k, int& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kNum) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
+                    return false;
+                }
+                dst = (int) it->second.num;
+                return true;
+            };
+            auto get_flt = [&](const char* k, float& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kNum) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
+                    return false;
+                }
+                dst = (float) it->second.num;
+                return true;
+            };
+            auto get_bool = [&](const char* k, bool& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kBool) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a boolean in " + jpath;
+                    return false;
+                }
+                dst = it->second.b;
+                return true;
+            };
+            auto get_str = [&](const char* k, std::string& dst) -> bool {
+                auto it = jroot.obj.find(k);
+                if (it == jroot.obj.end()) return true;
+                if (it->second.type != JsonVal::kStr) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not a string in " + jpath;
+                    return false;
+                }
+                dst = it->second.str;
+                return true;
+            };
+            if (!get_int("core_start", cfg.core_start) || !get_int("core_end", cfg.core_end) ||
+                !get_int("coda_lora_layers", cfg.coda_lora_layers) || !get_int("t_max", cfg.t_max) ||
+                !get_flt("lora_alpha", cfg.lora_alpha) || !get_bool("per_pass_conditioning", per_pass_cond) ||
+                !get_str("mode", cfg.mode))
+                return false;
         }
     }
 
@@ -992,114 +1074,7 @@ bool loop_adapter_replicate(std::string& err) {
     return upload_to_store(g_stores[dev], dev, tensors, cfg_copy, g_per_pass_cond, err);
 }
 
-int64_t loop_extra_gdn_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
-    const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
-    const int64_t I = std::max<int64_t>(qsa_interval, 1);
-    int64_t n_core_gdn = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
-        if ((l % I) != (I - 1)) ++n_core_gdn;
-    }
-    return n_core_gdn * (int64_t) la.extra_passes();
-}
-
-int64_t loop_extra_qsa_slots(int64_t layer_lo, int64_t layer_hi, int64_t qsa_interval) {
-    const LoopAdapter& la = g_pub;
-    if (!la.loaded()) return 0;
-    const int64_t I = std::max<int64_t>(qsa_interval, 1);
-    int64_t n_core_qsa = 0;
-    for (int64_t l = std::max<int64_t>(layer_lo, la.core_start); l < std::min<int64_t>(layer_hi, la.core_end); ++l) {
-        if ((l % I) == (I - 1)) ++n_core_qsa;
-    }
-    return n_core_qsa * (int64_t) la.extra_passes();
-}
-
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
-    const int64_t I = std::max<int64_t>(qsa_interval, 1);
-    if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
-    if (layer_lo < 0) layer_lo = 0;
-
-    std::vector<int64_t> base_gdn((size_t) n_layers, -1);
-    std::vector<int64_t> base_qsa((size_t) n_layers, -1);
-    int64_t gi = 0, qi = 0;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        if ((l % I) == (I - 1)) base_qsa[(size_t) l] = qi++;
-        else base_gdn[(size_t) l] = gi++;
-    }
-
-    const LoopAdapter& la = g_pub;
-    std::vector<LoopStep> out;
-    if (!la.loaded()) {
-        out.reserve((size_t) (layer_hi - layer_lo));
-        for (int64_t l = layer_lo; l < layer_hi; ++l) {
-            LoopStep s;
-            s.layer = l;
-            s.pass = 0;
-            s.gdn_slot = base_gdn[(size_t) l];
-            s.qsa_slot = base_qsa[(size_t) l];
-            s.materialize_after = (l == n_layers - 1) || (l == layer_hi - 1 && layer_hi < n_layers);
-            s.pending_before = (l > layer_lo);
-            out.push_back(s);
-        }
-        return out;
-    }
-
-    // Extra slots in SessionState immediately follow this stage's base range [ord0, ord0 + base_range).
-    int64_t next_extra_gdn = layer_hi - layer_hi / I;
-    int64_t next_extra_qsa = layer_hi / I;
-    // Prelude + Core pass 0
-    for (int64_t l = layer_lo; l < std::min<int64_t>(layer_hi, (int64_t) la.core_end); ++l) {
-        LoopStep s;
-        s.layer = l;
-        s.pass = 0;
-        s.gdn_slot = base_gdn[(size_t) l];
-        s.qsa_slot = base_qsa[(size_t) l];
-        s.save_anchor_before = (layer_lo == la.core_start && l == la.core_start);
-        s.save_anchor_after = (l == la.core_start - 1 && layer_hi >= la.core_end);
-        s.save_mprev_after = (l == la.core_end - 1 && layer_lo <= la.core_start);
-        out.push_back(s);
-    }
-    // Extra passes p = 1..T-1 over [core_start, core_end)
-    if (layer_lo <= la.core_start && layer_hi >= la.core_end) {
-        for (int p = 1; p < la.num_passes; ++p) {
-            for (int i = 0; i < la.core_len(); ++i) {
-                const int64_t l = la.core_start + i;
-                LoopStep s;
-                s.layer = l;
-                s.pass = p;
-                s.core_step = i;
-                if ((l % I) == (I - 1)) s.qsa_slot = next_extra_qsa++;
-                else s.gdn_slot = next_extra_gdn++;
-                s.run_workspace_entry = (i == 0);
-                s.run_cross_pass_mixer = true;
-                s.save_mprev_after = (i == la.core_len() - 1);
-                out.push_back(s);
-            }
-        }
-    }
-    // Coda [core_end, layer_hi)
-    for (int64_t l = std::max<int64_t>(layer_lo, (int64_t) la.core_end); l < layer_hi; ++l) {
-        LoopStep s;
-        s.layer = l;
-        s.pass = 0;
-        s.gdn_slot = base_gdn[(size_t) l];
-        s.qsa_slot = base_qsa[(size_t) l];
-        out.push_back(s);
-    }
-
-    // Mark materialization and pending FFN write flags consistently across all step boundaries
-    for (size_t idx = 0; idx < out.size(); ++idx) {
-        LoopStep& cur = out[idx];
-        const bool next_needs_r =
-            (idx + 1 < out.size()) &&
-            (out[idx + 1].run_workspace_entry || out[idx + 1].run_cross_pass_mixer || out[idx + 1].save_anchor_before);
-        const bool stage_exit = (idx + 1 == out.size() && layer_hi < n_layers);
-        cur.materialize_after = (cur.layer == n_layers - 1 && cur.pass == 0) || stage_exit || cur.save_anchor_after ||
-                                cur.save_mprev_after || next_needs_r;
-        cur.pending_before = (idx > 0) && !out[idx - 1].materialize_after;
-    }
-    return out;
-}
+#include "strata/kernels/loop_schedule.inc"
 
 bool loop_split_cyclic(const std::vector<int64_t>& stage_begin) {
     const LoopAdapter& la = g_pub;

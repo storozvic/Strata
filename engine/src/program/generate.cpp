@@ -5861,8 +5861,19 @@ int main(int argc, char** argv) {
     // ~1675 MiB) scale up by their extra expert bytes so layer-split sizing keeps accurate VRAM headroom.
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) {
-            std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch > 0 yet\n");
-            return 2;
+            // Route 2: plain --batch runs with the loop adapter.  What stays refused is --batch-mtp
+            // (the flag, STRATA_BATCH_MTP, the DFlash2 slot drafts), whose deferred commit is not loop-aware.
+            // Only the raw requests are knowable here; the effective --batch-mtp is resolved much later
+            // and refused there too (after the batch_mtp resolution below).  A lone STRATA_PIPED_MTP is
+            // inert: piped needs the effective batch_mtp, so it turns itself off later (the WARNING) and
+            // this start runs plain.
+            const char* bm_env = std::getenv("STRATA_BATCH_MTP");
+            const bool mtp_asked = o.batch_mtp || (bm_env != nullptr && bm_env[0] != '\0' && bm_env[0] != '0');
+            if (mtp_asked) {
+                std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch-mtp / "
+                                     "STRATA_BATCH_MTP (the deferred commit is not loop-aware yet)\n");
+                return 2;
+            }
         }
         const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
         std::string loop_sum, loop_err;
@@ -7947,6 +7958,15 @@ int main(int argc, char** argv) {
     if (piped_mtp) {
         pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
+    }
+    // Route 2, late refusal: the effective batch_mtp above (CLI, STRATA_BATCH_MTP, or the DFlash2 slot
+    // drafts) commits through the deferred path, which is not loop-aware.  This point is before every slot
+    // setup and before init_deferred_commit; later code only ever turns batch_mtp off again, and piped_mtp
+    // cannot outlive it, so a check here sees every configuration that could reach the deferred commit.
+    if (strata::kernels::loop_adapter().loaded() && batch_mtp) {
+        std::fprintf(stderr, "strata generate: --loop-adapter does not support --batch-mtp / STRATA_PIPED_MTP "
+                             "(the deferred commit is not loop-aware yet)\n");
+        return 2;
     }
     // STRATA_PIPED_LOOKUP (opt-in, #5864, off until the two-card measurement: =1 with STRATA_PIPED_MTP and the prompt
     // lookup, --suffix-draft): a slot's window in
@@ -21025,7 +21045,7 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || kvg.on || strata::kernels::loop_adapter().loaded())
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
