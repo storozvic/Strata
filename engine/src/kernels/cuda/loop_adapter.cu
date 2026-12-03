@@ -565,7 +565,22 @@ __global__ void lora_proj_b_add_kernel(const float* __restrict__ tmp, const floa
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = b_eff + (size_t) o * (size_t) rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            acc += tv.x * bv.x;
+            acc += tv.y * bv.y;
+            acc += tv.z * bv.z;
+            acc += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    }
     y[(size_t) t * (size_t) y_ld + (size_t) o] += acc;
 }
 
@@ -589,7 +604,22 @@ __global__ void workspace_combine_kernel(const float* __restrict__ anchor, const
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = entry_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            delta += tv.x * bv.x;
+            delta += tv.y * bv.y;
+            delta += tv.z * bv.z;
+            delta += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    }
     R_out[idx] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta;
 }
 
@@ -609,7 +639,22 @@ __global__ void mixer_combine_kernel(const float* __restrict__ x, const float* _
     const float* tr = tmp + (size_t) t * (size_t) rank;
     const float* br = mix_b + (size_t) j * (size_t) rank;
     float delta = 0.0f;
-    for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    if ((rank & 3) == 0) {
+        // rank % 4 == 0: cudaMalloc bases are 16B-aligned and row strides are rank multiples, so
+        // float4 loads just unroll the same single-accumulator ascending adds -- no reassociation.
+        const float4* tr4 = reinterpret_cast<const float4*>(tr);
+        const float4* br4 = reinterpret_cast<const float4*>(br);
+        for (int i = 0; i < rank / 4; ++i) {
+            const float4 tv = tr4[i];
+            const float4 bv = br4[i];
+            delta += tv.x * bv.x;
+            delta += tv.y * bv.y;
+            delta += tv.z * bv.z;
+            delta += tv.w * bv.w;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) delta += tr[r] * br[r];
+    }
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta;
 }
 
