@@ -1368,13 +1368,22 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
-            const size_t total = (size_t) nt * (size_t) lp->in_dim;
-            f16_to_f32_rows_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, cs>>>(xp, x_ld, st.d_f16_tmp,
-                                                                                     lp->in_dim, nt);
-            if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a,
-                                        lp->in_dim, st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank),
-                            st))
-                return;
+            // OP-1: read the FP16 activations directly with GemmEx (FP32
+            // compute) instead of converting them into the FP32 staging
+            // buffer first. The LoRA A matrix stays FP32; only the
+            // activation operand changes type, so product rounding differs
+            // from the Sgemm path by design (identity gate required).
+            // cuBLAS 2.1.10: with FP16 inputs and FP32 compute, K-split
+            // algorithms can overflow intermediate reductions, so disallow
+            // reduced-precision reductions for this call; the math mode is
+            // handle-global and is restored right after the call.
+            cublasSetMathMode(st.blas, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION);
+            const cublasStatus_t gemm_status =
+                cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a, CUDA_R_32F,
+                             lp->in_dim, xp, CUDA_R_16F, x_ld, &zero, tmp, CUDA_R_32F, lp->rank, CUBLAS_COMPUTE_32F,
+                             CUBLAS_GEMM_DEFAULT);
+            cublasSetMathMode(st.blas, CUBLAS_DEFAULT_MATH);
+            if (blas_failed(gemm_status, st)) return;
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff,
                                         lp->rank, tmp, lp->rank, &one, yp, y_ld),
                             st))
