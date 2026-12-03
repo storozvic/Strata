@@ -1193,9 +1193,12 @@ namespace {
 // cuBLAS call or kernel launch would otherwise leave stale scratch that the
 // next kernel silently consumes. The store ready flag is the one channel
 // every entry point already gates on, so a failure clears it: the adapter
-// stops instead of diverging silently.
-bool blas_failed(cublasStatus_t s, LoopAdapterStore& st) {
+// stops instead of diverging silently. The failure also prints one stderr
+// line that names the call site and the status code, so the stop stays
+// diagnosable from the serve log alone.
+bool blas_failed(cublasStatus_t s, LoopAdapterStore& st, const char* site) {
     if (s == CUBLAS_STATUS_SUCCESS) return false;
+    std::fprintf(stderr, "loop_adapter: %s failed (%d)\n", site, (int) s);
     st.ready = false;
     return true;
 }
@@ -1203,8 +1206,10 @@ bool blas_failed(cublasStatus_t s, LoopAdapterStore& st) {
 // cudaGetLastError is a host-side query, not a synchronization point, so this
 // check is safe during CUDA graph capture. It reads the calling thread's
 // last CUDA error.
-bool launch_failed(LoopAdapterStore& st) {
-    if (cudaGetLastError() == cudaSuccess) return false;
+bool launch_failed(LoopAdapterStore& st, const char* site) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return false;
+    std::fprintf(stderr, "loop_adapter: kernel launch failed (%d) in %s\n", (int) e, site);
     st.ready = false;
     return true;
 }
@@ -1224,7 +1229,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const int rank = la.entry_rank;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st)) return;
+    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st, "cublasSetStream in loop_workspace_entry")) return;
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1240,17 +1245,17 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
             // entry_a is [rank, 2*hc_dim] row-major; split into A_left and A_right with lda = 2*hc_dim
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, st.we.entry_a,
                                         2 * hc_dim, st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank),
-                            st))
+                            st, "cublasSgemm in loop_workspace_entry"))
                 return;
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one,
                                         st.we.entry_a + hc_dim, 2 * hc_dim, st.d_ws_na, hc_dim, &one, st.d_lora_tmp,
                                         rank),
-                            st))
+                            st, "cublasSgemm in loop_workspace_entry"))
                 return;
             // Reuse st.d_ws_na as delta [nt, hc_dim] = tmp @ entry_b^T
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, st.we.entry_b,
                                         rank, st.d_lora_tmp, rank, &zero, st.d_ws_na, hc_dim),
-                            st))
+                            st, "cublasSgemm in loop_workspace_entry"))
                 return;
             workspace_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_ws_na, st.we.gs_eff[(size_t) pass_idx],
@@ -1262,7 +1267,7 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
                 a_ptr, st.d_ws_ns, st.d_ws_rms, st.d_lora_tmp, st.we.entry_b, st.we.gs_eff[(size_t) pass_idx],
                 st.we.gm_eff[(size_t) pass_idx], o_ptr, n_embd, hc, hc_dim, rank);
         }
-        if (launch_failed(st)) return;
+        if (launch_failed(st, "loop_workspace_entry")) return;
     }
 }
 
@@ -1280,7 +1285,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const int rank = la.mixer_rank;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st)) return;
+    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st, "cublasSetStream in loop_cross_pass_mixer")) return;
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1293,11 +1298,11 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
         if (use_blas) {
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, rank, nt, hc_dim, &one, mx.mix_a, hc_dim,
                                         st.d_ws_ns, hc_dim, &zero, st.d_lora_tmp, rank),
-                            st))
+                            st, "cublasSgemm in loop_cross_pass_mixer"))
                 return;
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, hc_dim, nt, rank, &one, mx.mix_b, rank,
                                         st.d_lora_tmp, rank, &zero, st.d_ws_na, hc_dim),
-                            st))
+                            st, "cublasSgemm in loop_cross_pass_mixer"))
                 return;
             mixer_combine_delta_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 x_ptr, st.d_ws_na, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr, hc_dim);
@@ -1308,7 +1313,7 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
                 x_ptr, st.d_lora_tmp, mx.mix_b, mx.g_eff[(size_t) pass_idx], mx.dk_eff[(size_t) pass_idx], o_ptr,
                 hc_dim, rank);
         }
-        if (launch_failed(st)) return;
+        if (launch_failed(st, "loop_cross_pass_mixer")) return;
     }
 }
 
@@ -1324,7 +1329,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st)) return;
+    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st, "cublasSetStream in loop_lora_add")) return;
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1333,11 +1338,11 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
         if (use_blas) {
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a,
                                         lp->in_dim, xp, x_ld, &zero, tmp, lp->rank),
-                            st))
+                            st, "cublasSgemm in loop_lora_add"))
                 return;
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff,
                                         lp->rank, tmp, lp->rank, &one, yp, y_ld),
-                            st))
+                            st, "cublasSgemm in loop_lora_add"))
                 return;
         } else {
             lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
@@ -1345,7 +1350,7 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
         }
-        if (launch_failed(st)) return;
+        if (launch_failed(st, "loop_lora_add")) return;
     }
 }
 
@@ -1361,7 +1366,7 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
     const float one = 1.0f, zero = 0.0f;
-    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st)) return;
+    if (use_blas && blas_failed(cublasSetStream(st.blas, cs), st, "cublasSetStream in loop_lora_add_f16")) return;
 
     for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
         const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1373,11 +1378,11 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
                                                                                      lp->in_dim, nt);
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->rank, nt, lp->in_dim, &one, lp->a,
                                         lp->in_dim, st.d_f16_tmp, lp->in_dim, &zero, tmp, lp->rank),
-                            st))
+                            st, "cublasSgemm in loop_lora_add_f16"))
                 return;
             if (blas_failed(cublasSgemm(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, lp->out_dim, nt, lp->rank, &one, lp->b_eff,
                                         lp->rank, tmp, lp->rank, &one, yp, y_ld),
-                            st))
+                            st, "cublasSgemm in loop_lora_add_f16"))
                 return;
         } else {
             lora_proj_a_f16_kernel<<<dim3((unsigned) lp->rank, (unsigned) nt), 256, 0, cs>>>(xp, x_ld, lp->a, tmp,
@@ -1385,7 +1390,7 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
             lora_proj_b_add_kernel<<<dim3((unsigned) ((lp->out_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(
                 tmp, lp->b_eff, yp, y_ld, lp->out_dim, lp->rank);
         }
-        if (launch_failed(st)) return;
+        if (launch_failed(st, "loop_lora_add_f16")) return;
     }
 }
 
