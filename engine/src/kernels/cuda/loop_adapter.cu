@@ -85,12 +85,18 @@ struct JsonParser {
                         if (end - p < 5 || !hex4(cp)) return false;
                         p += 4;  // last hex digit; the ++p below steps past it
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') return false;
-                            p += 2;
-                            unsigned lo;
-                            if (end - p < 5 || !hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
-                            p += 4;
-                            cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            if (end - p < 3 || p[1] != '\\' || p[2] != 'u') {
+                                cp = 0xFFFDu;  // lone high surrogate -> U+FFFD
+                            } else {
+                                p += 2;
+                                unsigned lo;
+                                if (end - p < 5 || !hex4(lo)) return false;
+                                p += 4;
+                                if (lo < 0xDC00 || lo > 0xDFFF) cp = 0xFFFDu;
+                                else cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
+                            }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            cp = 0xFFFDu;  // stray low surrogate -> U+FFFD
                         }
                         if (cp < 0x80u) {
                             out.push_back((char) cp);
@@ -229,6 +235,7 @@ bool load_safetensors_cpu(const std::string& path, std::map<std::string, HostTen
         for (const auto& d : it_sh->second.arr) {
             const int64_t dim = (int64_t) d.num;
             if (dim < 0) { err = "loop_adapter: negative dimension for " + name; return false; }
+            if (dim > 0 && nelem > SIZE_MAX / 4 / (size_t) dim) { err = "loop_adapter: element count overflow for " + name; return false; }
             ht.shape.push_back(dim);
             nelem *= (uint64_t) dim;
         }
@@ -365,7 +372,15 @@ LoopAdapterStore g_stores[kMaxDevices];
 
 int current_dev() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (dev < 0 || dev >= kMaxDevices) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "loop_adapter: device id %d exceeds kMaxDevices=%d; using device 0\n", dev, kMaxDevices);
+        }
+        return 0;
+    }
     return dev;
 }
 
@@ -995,7 +1010,12 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
                     err = "loop_adapter: sidecar '" + std::string(k) + "' is not a number in " + jpath;
                     return false;
                 }
-                dst = (int) it->second.num;
+                const double v = it->second.num;
+                if (!std::isfinite(v) || v != std::floor(v)) {
+                    err = "loop_adapter: sidecar '" + std::string(k) + "' is not an integer in " + jpath;
+                    return false;
+                }
+                dst = (int) v;
                 return true;
             };
             auto get_flt = [&](const char* k, float& dst) -> bool {

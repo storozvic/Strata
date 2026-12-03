@@ -41,7 +41,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
     if (!la.loaded()) {
-        out.reserve((size_t) (layer_hi - layer_lo));
+        out.reserve((size_t) std::max<int64_t>(0, layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
             s.layer = l;
