@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -22,7 +23,9 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kChunkTok = 256;
+constexpr int kChunkTok = 256;     // default prefill rows per chunk; STRATA_LOOP_CHUNK_TOK overrides
+constexpr int kMinChunkTok = 256;  // lower clamp: prefill chunking below 256 rows never helped
+constexpr int kMaxChunkTok = 1024; // upper clamp: grid.y == chunk rows must stay <= 65535
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
@@ -300,13 +303,13 @@ struct LoopAdapterStore {
     std::vector<LoopLoraPair> coda_loras;
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
-    float* d_lora_tmp = nullptr;     // [kChunkTok, kMaxRank]
-    float* d_sh_lora_tmp = nullptr;  // [kChunkTok, kMaxRank] (dedicated for shared-expert stream!)
-    float* d_f16_tmp = nullptr;      // [kChunkTok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
+    float* d_lora_tmp = nullptr;     // [chunk_tok, kMaxRank]
+    float* d_sh_lora_tmp = nullptr;  // [chunk_tok, kMaxRank] (dedicated for shared-expert stream!)
+    float* d_f16_tmp = nullptr;      // [chunk_tok, max_f16_in_dim] (cuBLAS FP16->FP32 staging for prefill)
     int max_f16_in_dim = 0;
-    float* d_ws_ns = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
-    float* d_ws_rms = nullptr;       // [kChunkTok, hc]
+    float* d_ws_ns = nullptr;        // [chunk_tok, hc_dim]
+    float* d_ws_na = nullptr;        // [chunk_tok, hc_dim]
+    float* d_ws_rms = nullptr;       // [chunk_tok, hc]
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -1028,12 +1031,12 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
     st.max_f16_in_dim = max_in_dim;
-    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
-    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * kMaxRank * sizeof(float), err));
+    st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) max_in_dim * sizeof(float), err));
+    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) cfg.chunk_tok * (size_t) cfg.hc * sizeof(float), err));
     if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
         st.reset();
         return false;
@@ -1097,7 +1100,24 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     cfg.hc = hc;
     cfg.hc_dim = n_embd * hc;
     cfg.ckpt_path = safetensors_path;
+    cfg.chunk_tok = kChunkTok;
     bool per_pass_cond = true;
+
+    // STRATA_LOOP_CHUNK_TOK: opt-in prefill rows per chunked kernel launch. Unset stays byte-identical to the
+    // compile-time default; a non-numeric value is a loud error (same policy as sidecar fields) and values
+    // outside [kMinChunkTok, kMaxChunkTok] are clamped. Loaded once here, read by every chunk loop below.
+    if (const char* s = std::getenv("STRATA_LOOP_CHUNK_TOK")) {
+        int v = 0;
+        const char* q = s;
+        for (; *q >= '0' && *q <= '9'; ++q) {
+            if (v <= kMaxChunkTok) v = v * 10 + (*q - '0');  // saturate long digit strings, then clamp
+        }
+        if (q == s || *q != '\0') {
+            err = std::string("loop_adapter: STRATA_LOOP_CHUNK_TOK is not a number: ") + s;
+            return false;
+        }
+        cfg.chunk_tok = v < kMinChunkTok ? kMinChunkTok : (v > kMaxChunkTok ? kMaxChunkTok : v);
+    }
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
     // A sidecar that exists but does not parse, or that carries a wrong-typed field, is a loud error: a silent
@@ -1323,8 +1343,8 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += la.chunk_tok) {
+        const int nt = std::min(la.chunk_tok, n_tok - t0);
         const float* a_ptr = anchor + (size_t) t0 * (size_t) hc_dim;
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -1371,8 +1391,8 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += la.chunk_tok) {
+        const int nt = std::min(la.chunk_tok, n_tok - t0);
         const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -1405,13 +1425,14 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const int chunk_tok = g_pub.chunk_tok;
     // Note: shared_expert in verify decode runs on a side stream (n_tok <= 8); prefill is single-stream.
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += chunk_tok) {
+        const int nt = std::min(chunk_tok, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1437,13 +1458,14 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const bool is_sh =
         (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
     float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+    const int chunk_tok = g_pub.chunk_tok;
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && st.d_f16_tmp != nullptr &&
                            lp->in_dim <= st.max_f16_in_dim);
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += chunk_tok) {
+        const int nt = std::min(chunk_tok, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {

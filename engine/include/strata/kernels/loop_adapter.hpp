@@ -63,6 +63,7 @@ struct LoopAdapter {
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
     int t_max = 3;                 ///< checkpoint trained T_max (for slot clamping)
+    int chunk_tok = 256;           ///< prefill rows per chunked kernel launch (env STRATA_LOOP_CHUNK_TOK, clamped [256, 1024])
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;
     int64_t n_layers = 48;
